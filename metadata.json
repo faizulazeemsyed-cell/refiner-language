@@ -1,0 +1,6 @@
+{
+  "name": "Refiner Language",
+  "description": "Multilingual Arabic, Urdu, and Farsi diacritization, Quranic verse verification, screenshot-to-text OCR, translation, and Word-compatible formatting studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

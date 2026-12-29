@@ -28,33 +28,82 @@ function inferMime(file: File): 'image/png' | 'image/jpeg' | 'image/webp' | null
   return null;
 }
 
-function readAsDataItem(file: File, id: number, customName?: string): Promise<UploadedImageItem> {
+const MAX_BASE64_LEN = 2_800_000;
+const MAX_OCR_DIM = 2200;
+
+function readFileDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
-    const mimeType = inferMime(file);
-    if (!mimeType) {
-      reject(new Error(`"${file.name || 'فائل'}" قبول نہیں: صرف PNG، JPG اور WEBP تصاویر شامل کی جا سکتی ہیں۔`));
-      return;
-    }
     const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      const commaIdx = dataUrl.indexOf(',');
-      const base64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-      resolve({
-        id,
-        name: customName || file.name || `اسکرین شاٹ ${id}`,
-        mimeType,
-        base64,
-        dataUrl,
-        status: 'pending',
-        extractedText: '',
-        errorMsg: '',
-        overlapSkipped: 0,
-      });
-    };
+    reader.onload = () => resolve(String(reader.result || ''));
     reader.onerror = () => reject(new Error(`"${file.name || 'تصویر'}" پڑھی نہ جا سکی۔`));
     reader.readAsDataURL(file);
   });
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('تصویر لوڈ نہ ہو سکی۔'));
+    img.src = src;
+  });
+}
+
+async function compressIfNeeded(
+  dataUrl: string,
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+): Promise<{ dataUrl: string; base64: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' }> {
+  const commaIdx = dataUrl.indexOf(',');
+  const rawBase64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  if (rawBase64.length <= MAX_BASE64_LEN) {
+    return { dataUrl, base64: rawBase64, mimeType };
+  }
+
+  const img = await loadHtmlImage(dataUrl);
+  const scale = Math.min(1, MAX_OCR_DIM / Math.max(img.width || 1, img.height || 1));
+  const width = Math.max(1, Math.round((img.width || 1) * scale));
+  const height = Math.max(1, Math.round((img.height || 1) * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { dataUrl, base64: rawBase64, mimeType };
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+
+  let quality = 0.88;
+  let outUrl = canvas.toDataURL('image/jpeg', quality);
+  let outBase64 = outUrl.slice(outUrl.indexOf(',') + 1);
+  while (outBase64.length > MAX_BASE64_LEN && quality > 0.45) {
+    quality -= 0.12;
+    outUrl = canvas.toDataURL('image/jpeg', quality);
+    outBase64 = outUrl.slice(outUrl.indexOf(',') + 1);
+  }
+
+  return { dataUrl: outUrl, base64: outBase64, mimeType: 'image/jpeg' };
+}
+
+async function readAsDataItem(file: File, id: number, customName?: string): Promise<UploadedImageItem> {
+  const mimeType = inferMime(file);
+  if (!mimeType) {
+    throw new Error(`"${file.name || 'فائل'}" قبول نہیں: صرف PNG، JPG اور WEBP تصاویر شامل کی جا سکتی ہیں۔`);
+  }
+  const rawUrl = await readFileDataUrl(file);
+  const processed = await compressIfNeeded(rawUrl, mimeType);
+  return {
+    id,
+    name: customName || file.name || `اسکرین شاٹ ${id}`,
+    mimeType: processed.mimeType,
+    base64: processed.base64,
+    dataUrl: processed.dataUrl,
+    status: 'pending',
+    extractedText: '',
+    errorMsg: '',
+    overlapSkipped: 0,
+  };
 }
 
 function renderUnclearHighlighted(
@@ -192,11 +241,14 @@ export default function ScreenshotPanel({
     }
     const { combinedText, overlapCounts } = mergeExtractedScreenshotLines(doneTexts);
     onSyncText(combinedText);
-    const next = list.map((im) => ({ ...im, overlapSkipped: 0 }));
+    const overlapByIdx = new Map<number, number>();
     doneIndices.forEach((origIdx, pos) => {
-      next[origIdx].overlapSkipped = overlapCounts[pos] || 0;
+      overlapByIdx.set(origIdx, overlapCounts[pos] || 0);
     });
-    return next;
+    return list.map((im, idx) => ({
+      ...im,
+      overlapSkipped: overlapByIdx.get(idx) ?? 0,
+    }));
   };
 
   const handleRemove = (index: number) => {
@@ -268,7 +320,19 @@ export default function ScreenshotPanel({
             signal: ctrl.signal,
             body: JSON.stringify({ mimeType: item.mimeType, base64: item.base64 }),
           });
-          const data = (await res.json()) as { readable?: boolean; error_ur?: string; text?: string };
+          const rawBody = await res.text();
+          let data: { readable?: boolean; error_ur?: string; text?: string } = {};
+          try {
+            data = JSON.parse(rawBody) as { readable?: boolean; error_ur?: string; text?: string };
+          } catch {
+            if (res.status === 413) {
+              throw new Error('تصویر کا سائز سرور کی حد سے بڑا ہے۔ براہ کرم چھوٹی تصویر اپلوڈ کریں۔');
+            }
+            if (res.status === 504) {
+              throw new Error('تصویر پڑھنے میں زیادہ وقت لگا۔ براہ کرم دوبارہ کوشش کریں۔');
+            }
+            throw new Error(`سرور سے غیر متوقع جواب موصول ہوا (${res.status})۔`);
+          }
           if (!res.ok || data.readable === false || !data.text?.trim()) {
             throw new Error(data.error_ur || 'یہ تصویر پڑھی نہ جا سکی۔');
           }

@@ -191,10 +191,25 @@ export default function App() {
           body: JSON.stringify({ lines: batches[b] }),
         });
 
-        const data = (await res.json()) as {
+        const rawBody = await res.text();
+        let data: {
           blocks?: Array<{ lineIndex: number; parts: RawAiPart[] }>;
           error?: string;
-        };
+        } = {};
+        try {
+          data = JSON.parse(rawBody) as {
+            blocks?: Array<{ lineIndex: number; parts: RawAiPart[] }>;
+            error?: string;
+          };
+        } catch {
+          if (res.status === 504) {
+            throw new Error('سرور کا وقت ختم ہو گیا۔ براہ کرم متن کو چھوٹے حصوں میں چلائیں۔');
+          }
+          if (res.status === 404) {
+            throw new Error('API روٹ دستیاب نہیں۔ ڈپلائمنٹ کنفیگریشن چیک کریں۔');
+          }
+          throw new Error(`سرور سے غیر متوقع جواب موصول ہوا (${res.status})۔`);
+        }
 
         if (!res.ok) {
           throw new Error(data.error || `سرور خرابی (${res.status})`);
@@ -318,7 +333,16 @@ export default function App() {
         body: JSON.stringify({ text: inputText, targetLang: translateTarget }),
       });
 
-      const data = (await res.json()) as { translatedText?: string; error?: string };
+      const rawBody = await res.text();
+      let data: { translatedText?: string; error?: string } = {};
+      try {
+        data = JSON.parse(rawBody) as { translatedText?: string; error?: string };
+      } catch {
+        if (res.status === 504) {
+          throw new Error('ترجمے میں زیادہ وقت لگا۔ براہ کرم متن کو چھوٹے حصوں میں ترجمہ کریں۔');
+        }
+        throw new Error(`سرور سے غیر متوقع جواب موصول ہوا (${res.status})۔`);
+      }
       if (!res.ok || !data.translatedText?.trim()) {
         throw new Error(data.error || 'ترجمہ حاصل نہ ہو سکا۔');
       }
